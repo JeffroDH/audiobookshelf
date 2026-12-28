@@ -294,14 +294,19 @@ class AudibleSyncManager {
         this.withUserLock(user.id, () => this.syncItem(user, libraryItem, accounts, signal))
       )
       if (pendingPush) {
-        await this.withUserLock(user.id, async () => {
-          const owners = await this.resolvePushOwners(accounts, pendingPush.asin)
-          if (!owners.length) {
-            Logger.info(`[AudibleSync] push skipped for user ${user.id} asin ${pendingPush.asin}: no owning Audible account`)
-            return
-          }
-          await this.pushToOwners(user, pendingPush.book, pendingPush.asin, pendingPush.posMs, owners, null)
-        })
+        this.track(
+          this.withUserLock(user.id, async () => {
+            const owners = await this.resolvePushOwners(accounts, pendingPush.asin)
+            if (!owners.length) {
+              Logger.info(`[AudibleSync] push skipped for user ${user.id} asin ${pendingPush.asin}: no owning Audible account`)
+              return
+            }
+            await this.pushToOwners(user, pendingPush.book, pendingPush.asin, pendingPush.posMs, owners, null)
+          }).catch((error) => {
+            if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return
+            Logger.info(`[AudibleSync] item push skipped for user ${user.id}: ${error.message}`)
+          })
+        )
       }
     } catch (error) {
       if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return

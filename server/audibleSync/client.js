@@ -197,7 +197,7 @@ class AudibleClient {
   async libraryAsins(market, credentials, signal) {
     const asins = new Set()
     let cred = credentials
-    for (let page = 0; page < 20; page++) {
+    for (let page = 1; page <= 20; page++) {
       const path = `/1.0/library?${new URLSearchParams({
         num_results: '100',
         page: String(page),
@@ -224,7 +224,7 @@ class AudibleClient {
     try {
       const result = await this.signedJson(market, credentials, 'GET', path, null, signal)
       const itemAsin = normalizeAsin(result.json?.asin || result.json?.item?.asin)
-      return { owns: !itemAsin || itemAsin === normalizeAsin(asin), credentials: result.credentials }
+      return { owns: itemAsin === normalizeAsin(asin), credentials: result.credentials }
     } catch (error) {
       if (error instanceof AudibleStatusError && (error.status === 404 || error.status === 400)) {
         return { owns: false, credentials }

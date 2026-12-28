@@ -65,6 +65,7 @@ function startMock() {
     rejectedAcrs: [],
     failMetadata: false,
     delayMs: 0,
+    delayMetadataMs: 0,
     accessToken: 'access-1',
     nextAccount: 1,
     byToken: {}
@@ -143,6 +144,7 @@ function startMock() {
     }
     if (url.pathname === '/1.0/library' && req.method === 'GET') {
       mock.libraryHits++
+      if (url.searchParams.get('page') === '0' || !url.searchParams.get('page')) return send(400, { message: 'page must be 1 or greater' })
       const library = mock.byToken[req.headers['x-adp-token']] || { libraryOwned: mock.libraryOwned, positions: mock.positions }
       const owned = { ...(library.positions || {}), ...(library.libraryOwned || {}) }
       const items = Object.keys(owned).map((asin) => ({ asin, title: 'Owned Title' }))
@@ -157,6 +159,9 @@ function startMock() {
     }
     if (url.pathname.startsWith('/1.0/content/') && url.pathname.endsWith('/metadata') && req.method === 'GET') {
       mock.metadataHits++
+      if (mock.delayMetadataMs) {
+        await new Promise((resolve) => setTimeout(resolve, mock.delayMetadataMs))
+      }
       if (mock.failMetadata) return send(404, {})
       const asin = decodeURIComponent(url.pathname.split('/')[3])
       const library = mock.byToken[req.headers['x-adp-token']] || { contentAcrs: mock.contentAcrs, positions: mock.positions }
@@ -326,6 +331,7 @@ describe('Audible progress sync', function () {
 
     afterEach(async () => {
       manager.stop()
+      await manager.drain()
       if (httpMock) await httpMock.close()
       sinon.restore()
       if (Database.sequelize) await Database.sequelize.close()
@@ -527,6 +533,22 @@ describe('Audible progress sync', function () {
       await manager.pullForRequest(user, libraryItem)
       expect(Date.now() - started).to.be.lessThan(2500)
       expect(await Database.mediaProgressModel.findOne({ where: { userId: user.id, mediaItemId: book.id } })).to.equal(null)
+    })
+
+    it('does not wait for a post-pull push before returning from an item pull', async () => {
+      await connect()
+      const ctx = { audibleSyncManager: manager }
+      const patched = capture()
+      await AudibleController.update.call(ctx, { user, body: { pullTimeoutSeconds: 1 } }, patched)
+      await setProgress(55, nowMs + 30 * 1000)
+      httpMock.mock.positions.B00TEST001 = { positionMs: 1000, lastUpdated: nowMs, status: 'Exists', acr: 'ACR1' }
+      httpMock.mock.delayMetadataMs = 1500
+      const started = Date.now()
+      await manager.pullForRequest(user, libraryItem)
+      expect(Date.now() - started).to.be.lessThan(1000)
+      await manager.drain()
+      expect(httpMock.mock.putHits).to.be.at.least(1)
+      expect(httpMock.mock.putBodies.at(-1).acr).to.equal('ACR1')
     })
 
     it('throttles playback pushes to 3 minutes and flushes on close', async () => {
