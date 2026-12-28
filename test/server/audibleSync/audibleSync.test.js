@@ -1,6 +1,9 @@
 const { expect } = require('chai')
 const http = require('http')
 const crypto = require('crypto')
+const fs = require('fs').promises
+const os = require('os')
+const Path = require('path')
 const { Sequelize } = require('sequelize')
 const sinon = require('sinon')
 
@@ -14,8 +17,13 @@ const { deriveKey } = require('../../../server/audibleSync/crypto')
 const { oauthUrl, authorizationCode, challengeS256, newVerifier } = require('../../../server/audibleSync/oauth')
 const { signRequest } = require('../../../server/audibleSync/sign')
 const { resolveConflict, itemAsin } = require('../../../server/audibleSync/conflict')
+const { readLibationAcr } = require('../../../server/audibleSync/sidecar')
 const { listMarketplaces, lookupMarketplace, sweepDue, PULL_COOLDOWN_MS, PUSH_INTERVAL_MS } = require('../../../server/audibleSync/constants')
 const { up, down } = require('../../../server/migrations/v3.0.0-audible-progress-sync')
+
+function audibleTimestamp(ms) {
+  return new Date(ms).toISOString().replace('T', ' ').replace('Z', '')
+}
 
 const SECRET = 'audible-test-secret'
 
@@ -48,13 +56,14 @@ function startMock() {
     deregisterHits: 0,
     getHits: 0,
     putHits: 0,
-    licenseHits: 0,
+    metadataHits: 0,
     libraryHits: 0,
     putBodies: [],
     positions: {},
-    libraryAcrs: {},
-    includeAcr: true,
-    failLicense: false,
+    libraryOwned: {},
+    contentAcrs: {},
+    rejectedAcrs: [],
+    failMetadata: false,
     delayMs: 0,
     accessToken: 'access-1',
     nextAccount: 1,
@@ -88,7 +97,8 @@ function startMock() {
       const refresh = n === 1 ? 'refresh-1' : `refresh-${n}`
       mock.byToken[adp] = {
         positions: n === 1 ? mock.positions : {},
-        libraryAcrs: n === 1 ? mock.libraryAcrs : {}
+        libraryOwned: n === 1 ? mock.libraryOwned : {},
+        contentAcrs: n === 1 ? mock.contentAcrs : {}
       }
       return send(200, {
         response: {
@@ -120,41 +130,57 @@ function startMock() {
       for (const asin of asins) {
         const position = library.positions[asin]
         if (!position) continue
-        const annot = {
+        annots.push({
           asin,
           last_position_heard: {
             status: position.status || 'Exists',
             position_ms: position.positionMs,
-            last_updated: position.lastUpdated
+            last_updated: typeof position.lastUpdated === 'number' ? audibleTimestamp(position.lastUpdated) : position.lastUpdated
           }
-        }
-        if (mock.includeAcr) annot.acr = position.acr || ''
-        annots.push(annot)
+        })
       }
-      return send(200, { asin_last_position_heard_annots: annots })
+      return send(200, { asin_last_position_heard_annots: annots, response_groups: ['always-returned'] })
     }
     if (url.pathname === '/1.0/library' && req.method === 'GET') {
       mock.libraryHits++
-      const library = mock.byToken[req.headers['x-adp-token']] || { libraryAcrs: mock.libraryAcrs }
-      const items = Object.entries(library.libraryAcrs || {}).map(([asin, acr]) => ({ asin, acr }))
+      const library = mock.byToken[req.headers['x-adp-token']] || { libraryOwned: mock.libraryOwned, positions: mock.positions }
+      const owned = { ...(library.positions || {}), ...(library.libraryOwned || {}) }
+      const items = Object.keys(owned).map((asin) => ({ asin, title: 'Owned Title' }))
       return send(200, { items })
     }
     if (url.pathname.startsWith('/1.0/library/') && req.method === 'GET') {
       mock.libraryHits++
       const asin = decodeURIComponent(url.pathname.split('/').pop())
-      const library = mock.byToken[req.headers['x-adp-token']] || { libraryAcrs: mock.libraryAcrs }
-      if (!library.libraryAcrs?.[asin]) return send(404, {})
-      return send(200, { asin, acr: library.libraryAcrs[asin] })
+      const library = mock.byToken[req.headers['x-adp-token']] || { libraryOwned: mock.libraryOwned, positions: mock.positions }
+      if (!library.libraryOwned?.[asin] && !library.positions?.[asin]) return send(404, {})
+      return send(200, { asin, title: 'Owned Title' })
+    }
+    if (url.pathname.startsWith('/1.0/content/') && url.pathname.endsWith('/metadata') && req.method === 'GET') {
+      mock.metadataHits++
+      if (mock.failMetadata) return send(404, {})
+      const asin = decodeURIComponent(url.pathname.split('/')[3])
+      const library = mock.byToken[req.headers['x-adp-token']] || { contentAcrs: mock.contentAcrs, positions: mock.positions }
+      const acr = library.contentAcrs?.[asin] || library.positions?.[asin]?.acr || mock.contentAcrs[asin] || mock.positions[asin]?.acr || ''
+      if (!acr) return send(404, { message: 'Missing product attributes in Catalog datapath response.' })
+      return send(200, {
+        content_metadata: {
+          content_reference: {
+            acr,
+            asin,
+            codec: 'mp4a.40.2',
+            content_format: 'AAX_44_128',
+            version: '1'
+          }
+        },
+        response_groups: ['always-returned', 'content_reference']
+      })
     }
     if (url.pathname.startsWith('/1.0/lastpositions/') && req.method === 'PUT') {
       mock.putHits++
-      mock.putBodies.push(rawBody ? JSON.parse(rawBody) : {})
+      const body = rawBody ? JSON.parse(rawBody) : {}
+      mock.putBodies.push(body)
+      if (!body.acr || mock.rejectedAcrs.includes(body.acr)) return send(400, {})
       return send(200, {})
-    }
-    if (url.pathname.includes('/licenserequest')) {
-      mock.licenseHits++
-      if (mock.failLicense) return send(403, {})
-      return send(200, { content_metadata: { content_reference: { acr: 'ACR-LICENSE' } } })
     }
     send(404, {})
   })
@@ -423,27 +449,48 @@ describe('Audible progress sync', function () {
     it('skips a push when no ACR is available and continues the sync', async () => {
       await connect()
       await setProgress(55, nowMs + 30 * 1000)
-      httpMock.mock.includeAcr = false
-      httpMock.mock.failLicense = true
+      httpMock.mock.failMetadata = true
       httpMock.mock.positions.B00TEST001 = { positionMs: 1000, lastUpdated: nowMs, status: 'Exists' }
       const result = await manager.syncNow(user)
       expect(result.failed).to.equal(0)
       expect(httpMock.mock.putHits).to.equal(0)
       expect(result.skipped).to.be.at.least(1)
+      expect(Logger.info.calledWithMatch(/push skipped .* no ACR/)).to.equal(true)
     })
 
-    it('uses a library ACR when last positions omit it', async () => {
+    it('pushes with a metadata ACR when last positions omit it', async () => {
       await connect()
       await setProgress(55, nowMs + 30 * 1000)
-      httpMock.mock.includeAcr = false
-      httpMock.mock.failLicense = true
-      httpMock.mock.libraryAcrs.B00TEST001 = 'ACR-LIBRARY'
-      httpMock.mock.positions.B00TEST001 = { positionMs: 1000, lastUpdated: nowMs, status: 'Exists' }
+      httpMock.mock.positions.B00TEST001 = { positionMs: 1000, lastUpdated: nowMs, status: 'Exists', acr: 'ACR-META' }
+      const beforeMeta = httpMock.mock.metadataHits
       const result = await manager.syncNow(user)
       expect(result.pushed).to.equal(1)
-      expect(httpMock.mock.putBodies.at(-1).acr).to.equal('ACR-LIBRARY')
+      expect(httpMock.mock.metadataHits).to.be.greaterThan(beforeMeta)
+      expect(httpMock.mock.putBodies.at(-1)).to.include({ asin: 'B00TEST001', position_ms: 55000, acr: 'ACR-META' })
       const accountId = (await Database.audibleAccountModel.findOne({ where: { userId: user.id } })).id
-      expect(await Database.audibleAcrModel.cached(accountId, 'B00TEST001')).to.equal('ACR-LIBRARY')
+      expect(await Database.audibleAcrModel.cached(accountId, 'B00TEST001')).to.equal('ACR-META')
+
+      const later = nowMs + 90 * 1000
+      const current = await Database.mediaProgressModel.findOne({ where: { userId: user.id, mediaItemId: book.id } })
+      await Database.sequelize.query('UPDATE "mediaProgresses" SET "currentTime" = 80, "updatedAt" = :updatedAt WHERE "id" = :id', {
+        replacements: { updatedAt: new Date(later), id: current.id }
+      })
+      const cachedMeta = httpMock.mock.metadataHits
+      httpMock.mock.putHits = 0
+      const again = await manager.syncNow(user)
+      expect(again.pushed).to.equal(1)
+      expect(httpMock.mock.metadataHits).to.equal(cachedMeta)
+      expect(httpMock.mock.putBodies.at(-1).acr).to.equal('ACR-META')
+    })
+
+    it('does not request an ACR during a pull', async () => {
+      await connect()
+      httpMock.mock.positions.B00TEST001 = { positionMs: 33000, lastUpdated: nowMs, status: 'Exists', acr: 'ACR1' }
+      const beforeMeta = httpMock.mock.metadataHits
+      await manager.pullForRequest(user, libraryItem)
+      expect(httpMock.mock.metadataHits).to.equal(beforeMeta)
+      const current = await Database.mediaProgressModel.findOne({ where: { userId: user.id, mediaItemId: book.id } })
+      expect(Number(current.currentTime)).to.equal(33)
     })
 
     it('cools down open pulls for 45 seconds per user and ASIN', async () => {
@@ -516,6 +563,94 @@ describe('Audible progress sync', function () {
       manager.pushItem(user.id, libraryItem.id, null, false)
       await manager.drain()
       expect(httpMock.mock.putHits).to.equal(3)
+    })
+
+    it('throttles playback ticks after a skipped push', async () => {
+      await connect()
+      httpMock.mock.failMetadata = true
+      httpMock.mock.positions.B00TEST001 = { positionMs: 1000, lastUpdated: nowMs - 60 * 1000, status: 'Exists' }
+      await setProgress(20, nowMs)
+      manager.pushItem(user.id, libraryItem.id, null, false)
+      await manager.drain()
+      expect(httpMock.mock.putHits).to.equal(0)
+      const metadataAfterSkip = httpMock.mock.metadataHits
+      expect(metadataAfterSkip).to.be.at.least(1)
+      await Database.sequelize.query('UPDATE "mediaProgresses" SET "currentTime" = 40 WHERE "userId" = :userId', {
+        replacements: { userId: user.id }
+      })
+      manager.pushItem(user.id, libraryItem.id, null, false)
+      await manager.drain()
+      expect(httpMock.mock.metadataHits).to.equal(metadataAfterSkip)
+      expect(httpMock.mock.putHits).to.equal(0)
+    })
+
+    it('uses a Libation sidecar ACR before requesting Audible metadata', async () => {
+      await connect()
+      const dir = await fs.mkdtemp(Path.join(os.tmpdir(), 'abs-audible-'))
+      try {
+        await libraryItem.update({ path: dir })
+        libraryItem.path = dir
+        await fs.writeFile(
+          Path.join(dir, 'Test Book [B00TEST001].metadata.json'),
+          JSON.stringify({ ContentReference: { acr: 'ACR-SIDECAR', asin: 'B00TEST001' } })
+        )
+        await setProgress(55, nowMs + 30 * 1000)
+        httpMock.mock.positions.B00TEST001 = { positionMs: 1000, lastUpdated: nowMs, status: 'Exists', acr: 'ACR-META' }
+        const beforeMeta = httpMock.mock.metadataHits
+        const result = await manager.syncNow(user)
+        expect(result.pushed).to.equal(1)
+        expect(httpMock.mock.metadataHits).to.equal(beforeMeta)
+        expect(httpMock.mock.putBodies.at(-1).acr).to.equal('ACR-SIDECAR')
+        const accountId = (await Database.audibleAccountModel.findOne({ where: { userId: user.id } })).id
+        expect(await Database.audibleAcrModel.cached(accountId, 'B00TEST001')).to.equal('ACR-SIDECAR')
+        expect(await readLibationAcr({ path: dir, title: 'Test Book' }, 'B00TEST001')).to.equal('ACR-SIDECAR')
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true })
+      }
+    })
+
+    it('ignores a Libation sidecar whose ASIN does not match the book', async () => {
+      await connect()
+      const dir = await fs.mkdtemp(Path.join(os.tmpdir(), 'abs-audible-'))
+      try {
+        await libraryItem.update({ path: dir })
+        libraryItem.path = dir
+        await fs.writeFile(
+          Path.join(dir, 'Test Book [B00TEST001].metadata.json'),
+          JSON.stringify({ ContentReference: { acr: 'ACR-WRONG', asin: 'B00OTHER01' } })
+        )
+        await setProgress(55, nowMs + 30 * 1000)
+        httpMock.mock.positions.B00TEST001 = { positionMs: 1000, lastUpdated: nowMs, status: 'Exists', acr: 'ACR-META' }
+        const result = await manager.syncNow(user)
+        expect(result.pushed).to.equal(1)
+        expect(httpMock.mock.putBodies.at(-1).acr).to.equal('ACR-META')
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true })
+      }
+    })
+
+    it('falls back to metadata when Audible rejects a sidecar ACR', async () => {
+      await connect()
+      const dir = await fs.mkdtemp(Path.join(os.tmpdir(), 'abs-audible-'))
+      try {
+        await libraryItem.update({ path: dir })
+        libraryItem.path = dir
+        await fs.writeFile(
+          Path.join(dir, 'Test Book [B00TEST001].metadata.json'),
+          JSON.stringify({ ContentReference: { acr: 'ACR-SIDECAR', asin: 'B00TEST001' } })
+        )
+        httpMock.mock.rejectedAcrs = ['ACR-SIDECAR']
+        await setProgress(55, nowMs + 30 * 1000)
+        httpMock.mock.positions.B00TEST001 = { positionMs: 1000, lastUpdated: nowMs, status: 'Exists', acr: 'ACR-META' }
+        const result = await manager.syncNow(user)
+        expect(result.pushed).to.equal(1)
+        expect(httpMock.mock.putBodies.map((body) => body.acr)).to.include('ACR-SIDECAR')
+        expect(httpMock.mock.putBodies.at(-1).acr).to.equal('ACR-META')
+        const accountId = (await Database.audibleAccountModel.findOne({ where: { userId: user.id } })).id
+        expect(await Database.audibleAcrModel.cached(accountId, 'B00TEST001')).to.equal('ACR-META')
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true })
+      }
     })
 
     it('does not pull over an open playback session', async () => {
@@ -635,6 +770,37 @@ describe('Audible progress sync', function () {
       expect(Number(usOnly.currentTime)).to.equal(11)
       expect(Number(ukOnly.currentTime)).to.equal(22)
       expect(Number(both.currentTime)).to.equal(45)
+    })
+
+    it('does not treat a Libation sidecar as proof that every account owns the title', async () => {
+      await connect()
+      await connectAnother('uk', 'UK')
+      const dir = await fs.mkdtemp(Path.join(os.tmpdir(), 'abs-audible-'))
+      try {
+        await libraryItem.update({ path: dir })
+        libraryItem.path = dir
+        await fs.writeFile(
+          Path.join(dir, 'Test Book [B00TEST001].metadata.json'),
+          JSON.stringify({ ContentReference: { acr: 'ACR-SIDECAR', asin: 'B00TEST001' } })
+        )
+        await setProgress(55, nowMs + 30 * 1000)
+        httpMock.mock.byToken['adp-1'].positions = {
+          B00TEST001: { positionMs: 1000, lastUpdated: nowMs, status: 'Exists', acr: 'ACR-US' }
+        }
+        httpMock.mock.byToken['adp-2'].positions = {}
+        httpMock.mock.byToken['adp-2'].libraryOwned = {}
+        const result = await manager.syncNow(user)
+        expect(result.pushed).to.equal(1)
+        expect(httpMock.mock.putBodies).to.have.length(1)
+        expect(httpMock.mock.putBodies[0].acr).to.equal('ACR-SIDECAR')
+        const accounts = await Database.audibleAccountModel.findAll({ where: { userId: user.id } })
+        const us = accounts.find((account) => account.marketplace === 'us')
+        const uk = accounts.find((account) => account.marketplace === 'uk')
+        expect(await Database.audibleAcrModel.cached(us.id, 'B00TEST001')).to.equal('ACR-SIDECAR')
+        expect(await Database.audibleAcrModel.cached(uk.id, 'B00TEST001')).to.equal('')
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true })
+      }
     })
   })
 

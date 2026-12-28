@@ -28,10 +28,9 @@ class AudibleStatusError extends Error {
 
 /**
  * Audible and Amazon device API. Positions are read from
- * GET /1.0/annotations/lastpositions. ACRs come from that payload, the user's
- * library (GET /1.0/library), or a license request. Positions are written with
- * PUT /1.0/lastpositions/{asin}, which is the endpoint the official clients and
- * the live-tested sync use.
+ * GET /1.0/annotations/lastpositions. The ACR required to write a position is
+ * read from GET /1.0/content/{asin}/metadata. Positions are written with
+ * PUT /1.0/lastpositions/{asin}.
  */
 class AudibleClient {
   /**
@@ -175,8 +174,7 @@ class AudibleClient {
           asin: normalizeAsin(annot.asin),
           positionMs: parseMillis(annot.last_position_heard?.position_ms),
           lastUpdated: parseLastUpdated(annot.last_position_heard?.last_updated),
-          status: annot.last_position_heard?.status || '',
-          acr: typeof annot.acr === 'string' ? annot.acr : ''
+          status: annot.last_position_heard?.status || ''
         }
         if (position.asin) positions[position.asin] = position
       }
@@ -192,17 +190,18 @@ class AudibleClient {
   }
 
   /**
-   * Page the user's Audible library and collect ACRs keyed by ASIN.
-   * @returns {Promise<{ acrs: Map<string, string>, credentials: object }>}
+   * Page the user's Audible library and collect owned ASINs. Library payloads
+   * do not include the ACR needed to push a position.
+   * @returns {Promise<{ asins: Set<string>, credentials: object }>}
    */
-  async libraryAcrs(market, credentials, signal) {
-    const acrs = new Map()
+  async libraryAsins(market, credentials, signal) {
+    const asins = new Set()
     let cred = credentials
     for (let page = 0; page < 20; page++) {
       const path = `/1.0/library?${new URLSearchParams({
         num_results: '100',
         page: String(page),
-        response_groups: 'product_attrs,product_desc,product_details'
+        response_groups: 'product_attrs'
       }).toString()}`
       const result = await this.signedJson(market, cred, 'GET', path, null, signal)
       cred = result.credentials
@@ -210,22 +209,45 @@ class AudibleClient {
       if (!items.length) break
       for (const item of items) {
         const asin = normalizeAsin(item?.asin)
-        const acr = acrFromItem(item)
-        if (asin && acr) acrs.set(asin, acr)
+        if (asin) asins.add(asin)
       }
       if (items.length < 100) break
     }
-    return { acrs, credentials: cred }
+    return { asins, credentials: cred }
   }
 
   /**
-   * @returns {Promise<{ acr: string, credentials: object }>}
+   * @returns {Promise<{ owns: boolean, credentials: object }>}
    */
-  async libraryItemAcr(market, credentials, asin, signal) {
-    const path = `/1.0/library/${encodeURIComponent(asin)}?response_groups=product_attrs,product_desc,product_details`
+  async libraryHasItem(market, credentials, asin, signal) {
+    const path = `/1.0/library/${encodeURIComponent(asin)}?response_groups=product_attrs`
     try {
       const result = await this.signedJson(market, credentials, 'GET', path, null, signal)
-      return { acr: acrFromItem(result.json) || findAcr(result.json), credentials: result.credentials }
+      const itemAsin = normalizeAsin(result.json?.asin || result.json?.item?.asin)
+      return { owns: !itemAsin || itemAsin === normalizeAsin(asin), credentials: result.credentials }
+    } catch (error) {
+      if (error instanceof AudibleStatusError && (error.status === 404 || error.status === 400)) {
+        return { owns: false, credentials }
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Read the Audible Content Reference for a title. Live last-position and
+   * library payloads omit this value; content metadata includes it at
+   * content_metadata.content_reference.acr.
+   * @returns {Promise<{ acr: string, credentials: object }>}
+   */
+  async contentAcr(market, credentials, asin, signal) {
+    const path = `/1.0/content/${encodeURIComponent(asin)}/metadata?${new URLSearchParams({
+      response_groups: 'content_reference',
+      drm_type: 'Adrm',
+      quality: 'High'
+    }).toString()}`
+    try {
+      const result = await this.signedJson(market, credentials, 'GET', path, null, signal)
+      return { acr: acrFromMetadata(result.json), credentials: result.credentials }
     } catch (error) {
       if (error instanceof AudibleStatusError && (error.status === 404 || error.status === 400)) {
         return { acr: '', credentials }
@@ -235,35 +257,10 @@ class AudibleClient {
   }
 
   /**
-   * @returns {Promise<{ acr: string, credentials: object }>}
-   */
-  async licenseAcr(market, credentials, asin, signal) {
-    const path = `/1.0/content/${encodeURIComponent(asin)}/licenserequest`
-    try {
-      const result = await this.signedJson(
-        market,
-        credentials,
-        'POST',
-        path,
-        {
-          supported_drm_types: ['Mpeg', 'Adrm'],
-          quality: 'High',
-          consumption_type: 'Streaming',
-          response_groups: 'content_reference, last_position_heard'
-        },
-        signal
-      )
-      return { acr: findAcr(result.json), credentials: result.credentials }
-    } catch (error) {
-      if (error instanceof AudibleStatusError) return { acr: '', credentials }
-      throw error
-    }
-  }
-
-  /**
    * @returns {Promise<{ credentials: object }>}
    */
   async putPosition(market, credentials, asin, acr, positionMs, signal) {
+    if (!acr) throw new Error('Audible ACR is required to push a position')
     const path = `/1.0/lastpositions/${encodeURIComponent(asin)}`
     const result = await this.signedJson(market, credentials, 'PUT', path, { asin, position_ms: positionMs, acr }, signal)
     return { credentials: result.credentials }
@@ -364,31 +361,9 @@ function isOverflow(error) {
   return error instanceof AudibleStatusError && (error.status === 400 || error.status === 414)
 }
 
-function acrFromItem(item) {
-  if (!item || typeof item !== 'object') return ''
-  if (typeof item.acr === 'string' && item.acr) return item.acr
-  if (typeof item.content_reference?.acr === 'string') return item.content_reference.acr
-  if (typeof item.content_metadata?.content_reference?.acr === 'string') return item.content_metadata.content_reference.acr
-  if (Array.isArray(item.items)) {
-    for (const child of item.items) {
-      const acr = acrFromItem(child)
-      if (acr) return acr
-    }
-  }
-  return ''
-}
-
-function findAcr(value) {
-  if (!value || typeof value !== 'object') return ''
-  if (typeof value.acr === 'string' && value.acr) return value.acr
-  const children = Array.isArray(value) ? value : Object.values(value)
-  for (const child of children) {
-    if (child && typeof child === 'object') {
-      const acr = findAcr(child)
-      if (acr) return acr
-    }
-  }
-  return ''
+function acrFromMetadata(payload) {
+  const acr = payload?.content_metadata?.content_reference?.acr
+  return typeof acr === 'string' && acr ? acr : ''
 }
 
 function parseMillis(value) {
@@ -418,7 +393,6 @@ module.exports = {
   AudibleClient,
   AudibleStatusError,
   parseExpiresIn,
-  findAcr,
   parseMillis,
   parseLastUpdated
 }

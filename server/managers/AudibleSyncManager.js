@@ -6,10 +6,11 @@ const AudibleUserSettings = require('../models/AudibleUserSettings')
 const AudibleAccount = require('../models/AudibleAccount')
 const AudiblePendingLogin = require('../models/AudiblePendingLogin')
 const AudibleAcr = require('../models/AudibleAcr')
-const { AudibleClient } = require('../audibleSync/client')
+const { AudibleClient, AudibleStatusError } = require('../audibleSync/client')
 const { deriveKey } = require('../audibleSync/crypto')
 const { randomSerial, newVerifier, oauthUrl, authorizationCode } = require('../audibleSync/oauth')
 const { itemAsin, resolveConflict, timeMs } = require('../audibleSync/conflict')
+const { readLibationAcr } = require('../audibleSync/sidecar')
 const { ensureAudibleSchema } = require('../migrations/v3.0.0-audible-progress-sync')
 const {
   PENDING_TTL_MS,
@@ -289,7 +290,19 @@ class AudibleSyncManager {
       if (!asin) return
       if (!this.claimPull(user.id, asin)) return
       const timeoutMs = (settings.pullTimeoutSeconds || DEFAULT_PULL_TIMEOUT_SECONDS) * 1000
-      await this.runWithTimeout(timeoutMs, (signal) => this.withUserLock(user.id, () => this.syncItem(user, libraryItem, accounts, signal)))
+      const pendingPush = await this.runWithTimeout(timeoutMs, (signal) =>
+        this.withUserLock(user.id, () => this.syncItem(user, libraryItem, accounts, signal))
+      )
+      if (pendingPush) {
+        await this.withUserLock(user.id, async () => {
+          const owners = await this.resolvePushOwners(accounts, pendingPush.asin)
+          if (!owners.length) {
+            Logger.info(`[AudibleSync] push skipped for user ${user.id} asin ${pendingPush.asin}: no owning Audible account`)
+            return
+          }
+          await this.pushToOwners(user, pendingPush.book, pendingPush.asin, pendingPush.posMs, owners, null)
+        })
+      }
     } catch (error) {
       if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return
       Logger.info(`[AudibleSync] item pull skipped for user ${user?.id}: ${error.message}`)
@@ -454,7 +467,7 @@ class AudibleSyncManager {
       byAsin.get(asin).push(book)
     }
 
-    /** @type {Map<string, { account: object, positions: Record<string, object> }>} */
+    /** @type {Map<string, { account: object, positions: Record<string, object>, owned: Set<string> }>} */
     const fetched = new Map()
     for (const account of accounts) {
       const market = lookupMarketplace(account.marketplace)
@@ -462,19 +475,18 @@ class AudibleSyncManager {
       try {
         const positions = await this.client.lastPositions(market, cred, asins)
         cred = positions.credentials
-        for (const position of Object.values(positions.positions)) {
-          if (position.acr) await AudibleAcr.put(account.id, position.asin, position.acr)
-        }
+        /** @type {Set<string>} */
+        let owned = new Set()
         try {
-          const library = await this.client.libraryAcrs(market, cred)
+          const library = await this.client.libraryAsins(market, cred)
           cred = library.credentials
-          for (const [asin, acr] of library.acrs) await AudibleAcr.put(account.id, asin, acr)
+          owned = library.asins
         } catch (error) {
-          Logger.info(`[AudibleSync] library ACR lookup skipped for account ${account.id}: ${error.message}`)
+          Logger.info(`[AudibleSync] library ownership lookup skipped for account ${account.id}: ${error.message}`)
         }
         account.credentials = cred
         await AudibleAccount.savePlain(account, this.key)
-        fetched.set(account.id, { account, positions: positions.positions })
+        fetched.set(account.id, { account, positions: positions.positions, owned })
       } catch (error) {
         account.credentials = cred
         await AudibleAccount.savePlain(account, this.key)
@@ -490,11 +502,11 @@ class AudibleSyncManager {
       for (const entry of fetched.values()) {
         const position = entry.positions[asin]
         const cached = await AudibleAcr.cached(entry.account.id, asin)
-        const owns = !!cached || positionIsPresent(position)
+        const owns = !!cached || positionIsPresent(position) || entry.owned.has(asin)
         if (!owns) continue
         owners.push({
           account: entry.account,
-          position: positionIsPresent(position) ? position : { asin, positionMs: 0, lastUpdated: 0, status: '', acr: cached },
+          position: positionIsPresent(position) ? position : { asin, positionMs: 0, lastUpdated: 0, status: '' },
           hasAudible: positionIsPresent(position)
         })
       }
@@ -580,15 +592,15 @@ class AudibleSyncManager {
     }
     if (decision === 'push' && local) {
       throwIfAborted(signal)
-      await this.pushToOwners(user, book, asin, localPosMs, owners, null, signal)
-      return
+      return { book, asin, posMs: localPosMs }
     }
     this.remember(user.id, book.itemId, hasAudible ? audiblePosMs : localPosMs, false)
+    return null
   }
 
   /**
-   * Accounts that own an ASIN. A warm ACR cache is authoritative. If no enabled
-   * account has a cached ACR for this ASIN, query each enabled account.
+   * Accounts that own an ASIN for a pull. A warm ACR cache is authoritative.
+   * Pulls read last positions only and do not resolve ACRs.
    */
   async resolveOwners(accounts, asin, signal) {
     const cachedIds = new Set(await AudibleAcr.owners(accounts.map((account) => account.id), asin))
@@ -608,24 +620,12 @@ class AudibleSyncManager {
         await AudibleAccount.savePlain(account, this.key)
         throw error
       }
-      if (position?.acr) await AudibleAcr.put(account.id, asin, position.acr)
-      let acr = position?.acr || (await AudibleAcr.cached(account.id, asin))
-      if (!warm && !positionIsPresent(position) && !acr) {
-        try {
-          const library = await this.client.libraryItemAcr(market, cred, asin, signal)
-          cred = library.credentials
-          acr = library.acr || ''
-          if (acr) await AudibleAcr.put(account.id, asin, acr)
-        } catch (error) {
-          Logger.info(`[AudibleSync] library ACR skipped for ${asin}: ${error.message}`)
-        }
-      }
       account.credentials = cred
       await AudibleAccount.savePlain(account, this.key)
-      if (!positionIsPresent(position) && !acr && !cachedIds.has(account.id)) continue
+      if (!positionIsPresent(position) && !cachedIds.has(account.id)) continue
       owners.push({
         account,
-        position: positionIsPresent(position) ? position : { asin, positionMs: 0, lastUpdated: 0, status: '', acr },
+        position: positionIsPresent(position) ? position : { asin, positionMs: 0, lastUpdated: 0, status: '' },
         hasAudible: positionIsPresent(position)
       })
     }
@@ -650,35 +650,122 @@ class AudibleSyncManager {
         const asin = itemAsin(book)
         if (!asin) return false
         const accounts = (await AudibleAccount.listPlain(userId, this.key)).filter((account) => account.enabled)
-        const owners = []
-        for (const account of accounts) {
-          const acr = await AudibleAcr.cached(account.id, asin)
-          if (!acr) continue
-          owners.push({ account, position: { asin, acr }, hasAudible: false })
+        const owners = await this.resolvePushOwners(accounts, asin)
+        if (!owners.length) {
+          Logger.info(`[AudibleSync] push skipped for user ${userId} asin ${asin}: no owning Audible account`)
+          return false
         }
         return this.pushToOwners(user, book, asin, posMs, owners, null)
       })
-      if (!pushed) this.releasePushReservation(userId, libraryItemId)
+      if (!pushed) this.holdPushThrottle(userId, libraryItemId)
     } catch (error) {
-      this.releasePushReservation(userId, libraryItemId)
+      this.holdPushThrottle(userId, libraryItemId)
       throw error
     }
   }
 
   /**
-   * Push to each owning account that already has an ACR. Accounts without an ACR are skipped.
+   * Enabled accounts that own this ASIN. Used only when a push is needed.
+   */
+  async resolvePushOwners(accounts, asin, signal) {
+    const owners = []
+    for (const account of accounts) {
+      const owns = await this.accountOwnsAsin(account, asin, signal)
+      if (!owns) continue
+      owners.push({ account, position: { asin }, hasAudible: false })
+    }
+    return owners
+  }
+
+  /**
+   * @returns {Promise<boolean>}
+   */
+  async accountOwnsAsin(account, asin, signal) {
+    if (await AudibleAcr.cached(account.id, asin)) return true
+    const market = lookupMarketplace(account.marketplace)
+    let cred = account.credentials
+    try {
+      const fetched = await this.client.lastPositions(market, cred, [asin], signal)
+      cred = fetched.credentials
+      if (positionIsPresent(fetched.positions[asin])) {
+        account.credentials = cred
+        await AudibleAccount.savePlain(account, this.key)
+        return true
+      }
+    } catch (error) {
+      account.credentials = cred
+      await AudibleAccount.savePlain(account, this.key)
+      throw error
+    }
+    try {
+      const library = await this.client.libraryHasItem(market, cred, asin, signal)
+      cred = library.credentials
+      account.credentials = cred
+      await AudibleAccount.savePlain(account, this.key)
+      return !!library.owns
+    } catch (error) {
+      account.credentials = cred
+      await AudibleAccount.savePlain(account, this.key)
+      Logger.info(`[AudibleSync] library ownership skipped for account ${account.id} asin ${asin}: ${error.message}`)
+      return false
+    }
+  }
+
+  /**
+   * Resolve and cache the ACR for an owning account. Called only for a push.
+   * Order: database, Libation sidecar, Audible content metadata.
+   * @returns {Promise<{ acr: string, fromSidecar: boolean }>}
+   */
+  async resolveAcr(account, book, asin, signal) {
+    const sidecar = await readLibationAcr(book, asin)
+    const cached = await AudibleAcr.cached(account.id, asin)
+    if (cached) return { acr: cached, fromSidecar: !!sidecar && cached === sidecar }
+    if (sidecar) {
+      await AudibleAcr.put(account.id, asin, sidecar)
+      return { acr: sidecar, fromSidecar: true }
+    }
+    const acr = await this.fetchMetadataAcr(account, asin, signal)
+    return { acr, fromSidecar: false }
+  }
+
+  /**
+   * @returns {Promise<string>}
+   */
+  async fetchMetadataAcr(account, asin, signal) {
+    const market = lookupMarketplace(account.marketplace)
+    let cred = account.credentials
+    try {
+      const result = await this.client.contentAcr(market, cred, asin, signal)
+      cred = result.credentials
+      account.credentials = cred
+      await AudibleAccount.savePlain(account, this.key)
+      if (result.acr) await AudibleAcr.put(account.id, asin, result.acr)
+      return result.acr || ''
+    } catch (error) {
+      account.credentials = cred
+      await AudibleAccount.savePlain(account, this.key)
+      Logger.info(`[AudibleSync] ACR lookup failed for account ${account.id} asin ${asin}: ${error.message}`)
+      return ''
+    }
+  }
+
+  /**
+   * Push to each owning account, resolving and caching an ACR when needed.
    * @returns {Promise<boolean>} true if at least one push succeeded
    */
   async pushToOwners(user, book, asin, posMs, owners, skipAccountId, signal) {
     let pushed = false
     for (const owner of owners) {
       if (skipAccountId && owner.account.id === skipAccountId) continue
-      const acr = owner.position?.acr || (await AudibleAcr.cached(owner.account.id, asin))
-      if (!acr) continue
+      const resolved = await this.resolveAcr(owner.account, book, asin, signal)
+      if (!resolved.acr) {
+        Logger.info(`[AudibleSync] push skipped for account ${owner.account.id} asin ${asin}: no ACR`)
+        continue
+      }
       const market = lookupMarketplace(owner.account.marketplace)
       let cred = owner.account.credentials
       try {
-        const result = await this.client.putPosition(market, cred, asin, acr, posMs, signal)
+        const result = await this.client.putPosition(market, cred, asin, resolved.acr, posMs, signal)
         cred = result.credentials
         owner.account.credentials = cred
         await AudibleAccount.savePlain(owner.account, this.key)
@@ -686,6 +773,21 @@ class AudibleSyncManager {
       } catch (error) {
         owner.account.credentials = cred
         await AudibleAccount.savePlain(owner.account, this.key)
+        if (resolved.fromSidecar && isRejectedAcr(error)) {
+          const fallback = await this.fetchMetadataAcr(owner.account, asin, signal)
+          if (fallback && fallback !== resolved.acr) {
+            try {
+              const retry = await this.client.putPosition(market, owner.account.credentials, asin, fallback, posMs, signal)
+              owner.account.credentials = retry.credentials
+              await AudibleAccount.savePlain(owner.account, this.key)
+              pushed = true
+              continue
+            } catch (retryError) {
+              Logger.error(`[AudibleSync] push failed for account ${owner.account.id} asin ${asin}: ${retryError.message}`)
+              continue
+            }
+          }
+        }
         Logger.error(`[AudibleSync] push failed for account ${owner.account.id} asin ${asin}: ${error.message}`)
       }
     }
@@ -782,12 +884,10 @@ class AudibleSyncManager {
     return true
   }
 
-  releasePushReservation(userId, itemId) {
-    const state = this.items.get(`${userId}:${itemId}`)
-    if (state?.reserved) {
-      state.lastPush = 0
-      state.reserved = false
-    }
+  holdPushThrottle(userId, itemId) {
+    const state = this.itemState(userId, itemId)
+    state.lastPush = this.now()
+    state.reserved = false
   }
 
   remember(userId, itemId, posMs, pushed) {
@@ -857,16 +957,19 @@ class AudibleSyncManager {
 
 function describeItem(libraryItem) {
   const media = libraryItem.media || libraryItem.book || {}
+  const audioPaths = (media.audioFiles || []).map((file) => file?.metadata?.path).filter(Boolean)
   return {
     itemId: libraryItem.id,
     mediaId: media.id || libraryItem.mediaId,
     libraryId: libraryItem.libraryId,
     path: libraryItem.path,
     relPath: libraryItem.relPath,
+    title: media.title,
     asin: media.asin || media.metadata?.asin,
     duration: media.duration,
     explicit: media.explicit,
-    tags: media.tags
+    tags: media.tags,
+    audioPaths
   }
 }
 
@@ -958,6 +1061,10 @@ function throwIfAborted(signal) {
     error.name = 'AbortError'
     throw error
   }
+}
+
+function isRejectedAcr(error) {
+  return error instanceof AudibleStatusError && (error.status === 400 || error.status === 404)
 }
 
 module.exports = AudibleSyncManager
